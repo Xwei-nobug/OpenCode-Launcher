@@ -460,10 +460,11 @@ foreach ($p in $panes) {{\n\
     list
 }
 
-pub fn kill_sessions() -> Value {
+/// Kill the terminal panes this launcher opened (and the windows they live in),
+/// then drop the run script that started them.
+fn kill_tracked_sessions() -> Vec<Value> {
     let sessions = discover_sessions();
     let mut killed: Vec<Value> = Vec::new();
-    let mut swept = 0;
     for s in &sessions {
         if s.window_pid > 0 {
             let _ = run_status("taskkill", &["/PID", &s.window_pid.to_string(), "/F", "/T"]);
@@ -472,16 +473,62 @@ pub fn kill_sessions() -> Value {
         let _ = fs::remove_file(data_dir().join(&s.script));
         killed.push(json!({ "script": s.script }));
     }
-    // Sweep anything left — manually started sessions, orphans, the service.
-    for img in ["opencode.exe", "opencode2.exe"] {
-        let out = run_status("taskkill", &["/IM", img, "/F", "/T"]);
-        if out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout);
-            swept += text.matches("SUCCESS").count().max(1);
-        }
-    }
+    killed
+}
+
+/// Kill every opencode process that is still alive: sessions the launcher did
+/// not spawn, the shared background service behind the web UI, and the pty
+/// daemons that service owns.
+///
+/// One PowerShell pass matches by image name AND by install location, so the
+/// service (`opencode.exe serve --service`), the TUI, the legacy `opencode2`
+/// and the versioned `opencode-pty` binaries under `~/.cache/opencode/bin`
+/// are all covered — taskkill /IM alone missed the last two. Returns how many
+/// processes were targeted.
+fn sweep_opencode_processes() -> u32 {
+    let home = dirs_home().to_string_lossy().replace('\'', "''");
+    let me = std::process::id();
+    let script = format!(
+        r#"$ErrorActionPreference = 'SilentlyContinue'
+$home = '{home}'
+$self = {me}
+$names = @('opencode.exe', 'opencode2.exe', 'opencode-pty.exe')
+$hits = Get-CimInstance Win32_Process | Where-Object {{
+  if ($_.ProcessId -eq $self) {{ return $false }}
+  $n = $_.Name.ToLower()
+  if ($names -contains $n) {{ return $true }}
+  $p = $_.ExecutablePath
+  if (-not $p) {{ return $false }}
+  $lp = $p.ToLower()
+  ($lp.StartsWith($home.ToLower() + '\.cache\opencode\')) -or $lp.Contains('@opencode\cli\')
+}}
+$count = @($hits).Count
+foreach ($h in @($hits)) {{
+  $null = & taskkill.exe /PID $h.ProcessId /F /T 2>&1
+}}
+Write-Output ('OPENCODE_KILLED=' + $count)"#
+    );
+    let out = powershell(&script);
+    out.lines()
+        .find_map(|l| l.trim().strip_prefix("OPENCODE_KILLED="))
+        .and_then(|n| n.trim().parse::<u32>().ok())
+        .unwrap_or(0)
+}
+
+pub fn kill_sessions() -> Value {
+    let killed = kill_tracked_sessions();
+    let swept = sweep_opencode_processes();
     log(&format!("kill: sessions={} swept={}", killed.len(), swept));
     json!({ "ok": true, "killed": killed, "stale": [], "errors": [], "swept": swept })
+}
+
+/// Quit hook: closing the launcher ends every opencode process it can reach —
+/// terminal sessions, the background service and its pty daemons. Same sweep
+/// the "关闭 opencode" button runs; the caller closes the built-in Web window
+/// first, since that window is part of the launcher, not an opencode process.
+pub fn shutdown_opencode() -> Value {
+    log("quit: closing every opencode process");
+    kill_sessions()
 }
 
 /* ---------------------------------------------------------------- sessions --- */

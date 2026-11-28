@@ -76,7 +76,7 @@ opencode 是终端里的 AI 编程助手,裸用有几个日常麻烦:
 | 项目库、偏好、日志 | `%APPDATA%\opencode-launcher\` |
 | opencode 的会话与项目 | `~/.local/share/opencode/opencode.db`(SQLite) |
 
-关闭启动器窗口只退出界面,正在运行的 opencode 会话不受影响;需要结束它们时用顶部的「关闭 opencode」。
+关闭启动器窗口会一并结束所有 opencode 相关进程(终端里启动的会话、Web 后台服务及其 pty daemon);只想关界面、留着会话继续跑时,请先最小化而不是关闭启动器。工具栏的「关闭 opencode」做的是同一套清理,只是不退出启动器。
 
 ## 常见问题
 

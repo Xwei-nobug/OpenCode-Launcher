@@ -11,9 +11,14 @@
 mod core;
 
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
+
+/// Guards the quit sweep so it runs exactly once, no matter how many
+/// `ExitRequested` events the event loop emits on the way out.
+static QUIT_CLEANUP: AtomicBool = AtomicBool::new(false);
 
 fn as_str(v: &Value, key: &str) -> String {
     v.get(key).and_then(|x| x.as_str()).unwrap_or("").to_string()
@@ -693,6 +698,17 @@ fn main() {
         // WebviewWindow built as window content receives DragDrop as a
         // SYNTHESIZED WindowEvent (not WebviewEvent) on Windows.
         .on_window_event(|window, event| {
+            // Closing the launcher window means closing the launcher: take the
+            // built-in Web window down with it. Otherwise the app would keep
+            // running with only the Web window and the quit sweep (which needs
+            // the last window to go) would never run.
+            if window.label() == "main" {
+                if let tauri::WindowEvent::CloseRequested { .. } = event {
+                    if let Some(w) = window.app_handle().get_webview_window("opencode-web") {
+                        let _ = w.destroy();
+                    }
+                }
+            }
             if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
                 if window.label() != "opencode-web" { return; }
                 let payload = drop_payload_json(paths);
@@ -732,6 +748,29 @@ fn main() {
             cache_analyze, cache_clear, log_read, doctor,
             updater_check, updater_download, updater_install,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            // Closing the launcher (the last window going away by user
+            // interaction) ends every opencode process it can reach: run the
+            // sweep once, then let the event loop exit. The sweep shells out
+            // to PowerShell/taskkill, so it runs off-thread instead of freezing
+            // the teardown.
+            //
+            // A programmatic exit (`code` is Some) is the update / uninstall
+            // handoff: the installer is already starting and opencode is none
+            // of its business, so it must not be held up.
+            let tauri::RunEvent::ExitRequested { code, api, .. } = event else {
+                return;
+            };
+            if QUIT_CLEANUP.swap(true, Ordering::SeqCst) || code.is_some() {
+                return;
+            }
+            api.prevent_exit();
+            let handle = app.clone();
+            std::thread::spawn(move || {
+                core::shutdown_opencode();
+                let _ = handle.exit(0);
+            });
+        });
 }
